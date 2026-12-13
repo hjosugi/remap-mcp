@@ -102,3 +102,72 @@ def test_bad_definition(tmp_path):
     path.write_text("[]")
     with pytest.raises(definition.DefinitionError, match="not a VIA keyboard definition"):
         definition.load(path)
+
+
+def _definition(tmp_path, keymap, labels=()):
+    data = {
+        "name": "Test",
+        "vendorId": "0xFEED",
+        "productId": "0x0002",
+        "matrix": {"rows": 8, "cols": 16},
+        "layouts": {"labels": list(labels), "keymap": keymap},
+    }
+    path = tmp_path / "test.json"
+    path.write_text(json.dumps(data))
+    return definition.load(path)
+
+
+def test_option_bits_follow_via(tmp_path):
+    """The first option sits in the highest bits (the-via/app bit-pack.ts)."""
+    found = _definition(tmp_path, [["0,0"]], ["Split", ["Enter", "ANSI", "ISO", "Big"], "Stepped"])
+    assert found.option_bits() == [1, 2, 1]
+    assert found.options_value([1, 2, 0]) == 0b1_10_0
+    assert found.choices(0b1_10_0) == [1, 2, 0]
+    assert found.choices(0b0_11_1) == [0, 0, 1]  # 3 names no choice of "Enter": the first is used
+
+
+def test_decals_and_blockers_are_not_keys(tmp_path):
+    found = _definition(tmp_path, [["0,0", {"d": True}, "0,1", "0,2"]])
+    assert [key.id for key in found.layout()] == ["0,0", "0,2"]
+    assert [key.x for key in found.layout()] == [0, 2]  # the decal still takes its place
+
+
+def test_legend_alignment(tmp_path):
+    """With a=7 a key has one legend, in the middle: no matrix position there."""
+    found = _definition(tmp_path, [["0,0\n\n\n1,0", {"a": 7}, "0,1"]], ["A", "B"])
+    assert [(key.id, key.option) for key in found.keys if key.row is not None] == [("0,0", (1, 0))]
+
+
+def test_another_choice_is_placed_by_its_pivot_key(tmp_path):
+    """VIA lines groups up by their top-most (then left-most) key, not by
+    the corner of their bounding box."""
+    keymap = [
+        [{"x": 1}, "0,1\n\n\n0,0"],
+        ["1,0\n\n\n0,0", "1,1\n\n\n0,0"],
+        [{"y": 1, "x": 5}, "0,1\n\n\n0,1"],
+        [{"x": 5, "w": 2}, "1,0\n\n\n0,1"],
+    ]
+    found = _definition(tmp_path, keymap, [["Shape", "Tee", "Bar"]])
+    assert sorted((key.id, key.x, key.y) for key in found.layout([1])) == [("0,1", 1, 0), ("1,0", 1, 1)]
+
+
+def test_rows_of_a_row_staggered_board(tmp_path):
+    keymap = [
+        ["0,0", "0,1", "0,2", {"x": 0.5}, "0,3"],
+        [{"w": 1.5}, "1,0", "1,1", "1,2", {"x": 0.5, "h": 2}, "1,3"],
+        [{"w": 1.75}, "2,0", "2,1", "2,2"],
+        [{"y": 0.25, "x": 2.75}, "3,2"],
+    ]
+    rows = [[key.id for key in row] for row in _definition(tmp_path, keymap).physical_rows()]
+    assert rows == [["0,0", "0,1", "0,2", "0,3"], ["1,0", "1,1", "1,2", "1,3"], ["2,0", "2,1", "2,2"], ["3,2"]]
+
+
+def test_rows_of_tilted_halves(tmp_path):
+    keymap = [
+        [{"r": 12, "rx": 1, "ry": 1}, "0,0", "0,1", "0,2"],
+        ["1,0", "1,1", "1,2"],
+        [{"r": -12, "rx": 9, "ry": 1, "x": -3}, "0,5", "0,6", "0,7"],
+        [{"x": -3}, "1,5", "1,6", "1,7"],
+    ]
+    rows = [[key.id for key in row] for row in _definition(tmp_path, keymap).physical_rows()]
+    assert rows == [["0,0", "0,1", "0,2", "0,5", "0,6", "0,7"], ["1,0", "1,1", "1,2", "1,5", "1,6", "1,7"]]

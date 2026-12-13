@@ -22,7 +22,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__, config, render
-from .service import Remap, RemapError
+from .service import ERRORS, Remap, RemapError
 
 INSTRUCTIONS = """\
 Read and change the keymap of a QMK keyboard that runs VIA firmware, like the Remap web app does, and flash \
@@ -62,18 +62,22 @@ def remap() -> Remap:
 
 
 async def _run(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run blocking work off the event loop. Anything it reports comes back as
+    a tool error whose text the model can act on."""
     async with _lock:
         try:
             return await anyio.to_thread.run_sync(partial(function, *args, **kwargs))
-        except RemapError as error:
+        except ERRORS as error:
             raise ToolError(str(error)) from None
+        except OSError as error:  # a file that cannot be read or written
+            raise ToolError(f"{error.strerror or error}: {error.filename or ''}".rstrip(": ")) from None
 
 
 Keyboard = Annotated[
     str | None,
     Field(
         description="Which keyboard: its name or USB id from remap_list_keyboards (e.g. 'Keyball61' or '5957:0100'). "
-        "Leave out when only one is connected."
+        "Leave out when only one is connected, or when reading a file that says which keyboard it is for."
     ),
 ]
 Source = Annotated[
@@ -84,19 +88,21 @@ Source = Annotated[
     ),
 ]
 Layers = Annotated[
-    list[str] | None,
-    Field(description="Only these layers, by number or name (e.g. ['0', 'LOWER']). Leave out for all layers."),
+    list[int | str] | None,
+    Field(description="Only these layers, by number or name (e.g. [0, 'LOWER']). Leave out for all layers."),
 ]
 
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+# Changes nothing on a keyboard, but writes a file the caller names.
+FILES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
 
 
 class KeyChange(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    layer: str = Field(description="Layer number or name, e.g. '0' or 'LOWER'.")
+    layer: int | str = Field(description="Layer number or name, e.g. 0 or 'LOWER'.")
     key: str = Field(description="The key as 'row,col' in the switch matrix, e.g. '4,5' (see remap_get_keymap).")
     keycode: str = Field(
         description="The new keycode as in keymap.c, e.g. 'KC_ESC', 'LT(2,KC_SPC)', 'LCTL_T(KC_ESC)', 'MO(1)', "
@@ -185,7 +191,7 @@ async def remap_search_keycodes(
     return await _run(remap().search_keycodes, query, limit, keyboard)
 
 
-@mcp.tool(title="Draw the keymap", annotations=READ, structured_output=False)
+@mcp.tool(title="Draw the keymap", annotations=FILES, structured_output=False)
 async def remap_render_keymap(
     keyboard: Keyboard = None,
     source: Source = "keyboard",
@@ -233,7 +239,7 @@ async def remap_render_keymap(
     return ["\n".join(notes), Image(data=png, format="png")]
 
 
-@mcp.tool(title="Save the keymap to a file", annotations=WRITE)
+@mcp.tool(title="Save the keymap to a file", annotations=FILES)
 async def remap_save_keymap(
     path: Annotated[str, Field(description="File to write, e.g. '~/keymaps/keyball61-2026-01-31.json'.")],
     keyboard: Keyboard = None,
@@ -420,18 +426,20 @@ async def remap_flash_firmware(
 ) -> dict[str, Any]:
     """Write a firmware to the keyboard's Pro Micro (Caterina bootloader), verify it and restart the keyboard.
 
-    Only when the user asked to flash. The half with the USB cable is flashed. If the current firmware has VIA,
-    the keyboard enters its bootloader by itself; otherwise the user must press the reset button twice while
-    this tool waits (tell them before calling). The keyboard does not type for about 10 seconds. The bootloader
-    itself is never overwritten, so a failed flash can be repeated. A firmware of a different build resets the
-    stored keymap to its own default: save the keymap first if it should survive.
+    Only when the user asked to flash. The half with the USB cable is flashed. The keyboard has to be in its
+    bootloader, and that takes a person: tell the user to press the reset button twice (or a Boot key of their
+    keymap) right after you call this, while it waits `wait_seconds`. A bootloader that is already waiting is
+    used at once. (Firmware older than QMK 0.19, or one whose keymap adds the VIA command back, restarts by
+    itself.) The keyboard does not type for about 10 seconds. The bootloader itself is never overwritten, so a
+    failed flash can be repeated. A firmware of a different build resets the stored keymap to its own
+    default: save the keymap first if it should survive.
     """
     report, steps = _progress(ctx)
     result = await _run(remap().flash_firmware, path, keyboard, wait_seconds, force, report)
     return {**result, "steps": steps}
 
 
-@mcp.tool(title="Back up the firmware", annotations=WRITE)
+@mcp.tool(title="Back up the firmware", annotations=FILES)
 async def remap_backup_firmware(
     ctx: Context,
     directory: Annotated[str, Field(description="Directory for flash.bin and eeprom.bin; created if missing.")],
@@ -443,8 +451,8 @@ async def remap_backup_firmware(
     """Copy the keyboard's whole flash and EEPROM to files through the bootloader. Nothing is written to it.
 
     Works without VIA, so it is how to learn what an unknown firmware does: afterwards read its keymap with
-    remap_get_keymap(source=<flash.bin>). Entering the bootloader works as in remap_flash_firmware, and the
-    keyboard restarts when done.
+    remap_get_keymap(source=<flash.bin>). The user has to put the keyboard into its bootloader as for
+    remap_flash_firmware (reset button twice while this waits); the keyboard restarts when done.
     """
     report, steps = _progress(ctx)
     result = await _run(remap().backup_firmware, directory, keyboard, wait_seconds, report)

@@ -4,8 +4,8 @@ import pytest
 
 from helpers import make_image, to_hex
 from remap_mcp import hid
-from remap_mcp.config import Config
-from remap_mcp.service import Remap, RemapError
+from remap_mcp.config import Config, KeyboardSettings
+from remap_mcp.service import ERRORS, Remap, RemapError
 
 
 @pytest.fixture
@@ -37,6 +37,33 @@ def test_unknown_via_keyboard_is_explained(monkeypatch):
     assert remap.list_keyboards()[0]["problem"].startswith("no definition")
     with pytest.raises(RemapError, match="no definition for it"):
         remap.get_keymap()
+
+
+def test_settings_give_the_layout_options_when_the_keyboard_cannot_be_asked(keyball61, fake, tmp_path):
+    path = tmp_path / "fw.hex"
+    path.write_text(to_hex(make_image(keyball61, fake.default)))
+    settings = KeyboardSettings(layout_options={"Ball availability": "Right"})
+    remap = Remap(Config(keyboards={"5957:0100": settings}))
+    assert len(remap.get_keymap("keyball61", str(path))["rows"][4]) == 11
+    assert len(Remap(Config()).get_keymap("keyball61", str(path))["rows"][4]) == 14
+    settings.layout_options = {"Ball availability": "Sideways"}
+    with pytest.raises(RemapError, match="one of: None, Right, Left, Dual"):
+        remap.get_keymap("keyball61", str(path))
+
+
+def test_a_file_says_which_keyboard_it_is_for(keyball61, fake, tmp_path):
+    remap = Remap(Config())  # nothing connected
+    firmware_file, saved = tmp_path / "fw.hex", tmp_path / "saved.json"
+    firmware_file.write_text(to_hex(make_image(keyball61, fake.default)))
+    assert remap.get_keymap(source=str(firmware_file))["keyboard"] == "Keyball61"
+    assert remap.inspect_firmware(str(firmware_file))["built_for"] == "Keyball61"
+    remap.save_keymap(str(saved), source=str(firmware_file))
+    assert remap.get_keymap(source=str(saved))["layers"][0]["keys"]["0,0"] == "KC_ESC"
+    assert remap.render(source=str(saved))[0].startswith("<svg")
+    unknown = tmp_path / "other.bin"
+    unknown.write_bytes(b"\x00" * 400)
+    with pytest.raises(RemapError, match="no known keyboard is connected"):
+        remap.get_keymap(source=str(unknown))
 
 
 def test_nothing_connected():
@@ -149,7 +176,7 @@ def test_lighting(remap):
         remap.set_lighting("rgb_matrix", {"brightness": 1})
     with pytest.raises(RemapError, match="rgblight takes"):
         remap.set_lighting("rgblight", {"colour": 1})
-    with pytest.raises(RemapError, match="0-255"):
+    with pytest.raises(ERRORS, match="0-255"):
         remap.set_lighting("rgblight", {"brightness": 999})
 
 
@@ -161,9 +188,9 @@ def test_macros(remap):
     assert remap.set_macro(3, "")["macros"][3] == ""
     with pytest.raises(RemapError, match="macros 0 to 15"):
         remap.set_macro(16, "x")
-    with pytest.raises(RemapError, match="room for 128"):
+    with pytest.raises(ERRORS, match="room for 128"):
         remap.set_macro(0, "x" * 200)
-    with pytest.raises(RemapError, match="basic keys"):
+    with pytest.raises(ERRORS, match="basic keys"):
         remap.set_macro(0, "{MO(1)}")
 
 
@@ -242,7 +269,7 @@ def test_flash_without_via_waits_for_the_reset_button(monkeypatch, new_firmware)
     messages = []
     with pytest.raises(RemapError, match=r"no bootloader appeared within 0 seconds.*press the reset button twice"):
         Remap(Config()).flash_firmware(str(path), wait=0.2, progress=messages.append)
-    assert "reset button must be pressed twice now" in messages[0]
+    assert "press the reset button twice now" in messages[0]
 
 
 def test_backup(remap, fake, new_firmware, tmp_path):

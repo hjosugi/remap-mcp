@@ -21,6 +21,7 @@ definitions = ["defs"]
 [keyboards."5957:0100"]
 layers = ["BASE", "MOUSE"]
 firmware = "firmware/kb.hex"
+layout_options = { "Ball availability" = "Right" }
 [keyboards."5957:0100".notes]
 1 = "auto"
 [keyboards."5957:0100".keycaps]
@@ -34,6 +35,7 @@ firmware = "firmware/kb.hex"
     assert loaded.definitions == [tmp_path / "defs"]
     assert board.layers == ["BASE", "MOUSE"] and board.notes == {1: "auto"} and board.keycaps == {"2,0": "Fn"}
     assert board.firmware == tmp_path / "firmware/kb.hex"  # relative to the settings file
+    assert board.layout_options == {"Ball availability": "Right"}
 
 
 def test_environment_overrides(tmp_path, monkeypatch):

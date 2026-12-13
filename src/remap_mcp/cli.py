@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, config, render
-from .service import Remap, RemapError
+from .service import ERRORS, Remap, RemapError
 
 
 def _print(data: object) -> None:
@@ -262,7 +262,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return args.run(Remap(config.load(), os.environ.get("REMAP_MCP_SIMULATE")), args)
-    except (RemapError, config.ConfigError) as error:
+    except (*ERRORS, config.ConfigError) as error:
+        print(f"remap-mcp: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
         print(f"remap-mcp: {error}", file=sys.stderr)
         return 1
 

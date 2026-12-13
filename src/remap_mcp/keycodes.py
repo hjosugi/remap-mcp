@@ -144,7 +144,7 @@ _WORDS = {
         "layer": "L{}", "mods": {0x01: "Ctrl", 0x02: "Shift", 0x04: "Alt", 0x08: "GUI"},
     },
     "ja": {
-        "hold": "長押し", "MO": "押している間", "TO": "切り替え", "DF": "既定にする", "TG": "入/切",
+        "hold": "長押し", "MO": "押す間", "TO": "切り替え", "DF": "既定にする", "TG": "入/切",
         "OSL": "次の 1 打だけ", "TT": "押す間/連打で固定", "one_shot": "次の 1 打だけ", "boot": "書き込み",
         "layer": "L{}", "mods": {0x01: "Ctrl", 0x02: "Shift", 0x04: "Alt", 0x08: "Win"},
     },
@@ -234,7 +234,21 @@ class Keycodes:
     # Names
 
     def name(self, code: int) -> str:
-        """The keycode as it would be written in keymap.c, e.g. LT(2,KC_SPC)."""
+        """The keycode as it would be written in keymap.c, e.g. LT(2,KC_SPC).
+
+        Always something parse() turns back into the same number: a number
+        with no faithful spelling (a mod-tap with no modifier, an unassigned
+        code) comes out as hex.
+        """
+        text = self._name(code)
+        try:
+            if self.parse(text) == code:
+                return text
+        except KeycodeError:
+            pass
+        return f"0x{code:04X}"
+
+    def _name(self, code: int) -> str:
         if self.os_layout == "jis" and code in _JP_NAME:
             return _JP_NAME[code]
         if code in self._custom_name:
@@ -246,22 +260,24 @@ class Keycodes:
         if _in(code, "QK_BASIC"):
             return _short(code) or f"0x{code:04X}"
         if _in(code, "QK_MODS"):
-            mods, inner = code >> 8, self.name(code & 0xFF)
+            mods, inner = code >> 8, self._name(code & 0xFF)
             side = "R" if mods & 0x10 else "L"
             for mod, bit in (("GUI", 8), ("ALT", 4), ("SFT", 2), ("CTL", 1)):
                 if mods & bit:
                     inner = f"{side}{mod}({inner})"
             return inner
         if _in(code, "QK_MOD_TAP"):
-            mods, tap = (code >> 8) & 0x1F, self.name(code & 0xFF)
+            mods, tap = (code >> 8) & 0x1F, self._name(code & 0xFF)
             single = [mod for mod, bits in MODS.items() if bits == mods]
             return f"{single[0]}_T({tap})" if single else f"MT({_mods_name(mods)},{tap})"
         if _in(code, "QK_LAYER_TAP"):
-            return f"LT({(code >> 8) & 0xF},{self.name(code & 0xFF)})"
+            return f"LT({(code >> 8) & 0xF},{self._name(code & 0xFF)})"
         if _in(code, "QK_LAYER_MOD"):
             return f"LM({(code >> 5) & 0xF},{_mods_name(code & 0x1F)})"
         if _in(code, "QK_ONE_SHOT_MOD"):
             return f"OSM({_mods_name(code & 0x1F)})"
+        if _in(code, "QK_TAP_DANCE"):
+            return f"TD({code - _R['QK_TAP_DANCE']})"
         for key, start in _LAYER_KEYS.items():
             if start <= code <= start + 0x1F:
                 return f"{key}({code - start})"
@@ -273,7 +289,12 @@ class Keycodes:
             return True
         if _in(code, "QK_MODS") or _in(code, "QK_MOD_TAP") or _in(code, "QK_LAYER_TAP"):
             return (code & 0xFF) in NAMES
-        if _in(code, "QK_LAYER_MOD") or _in(code, "QK_ONE_SHOT_MOD"):
+        # Ranges where every number is a keycode, named here or not: a
+        # firmware's own tap dances, macros and custom keys.
+        if any(
+            _in(code, name)
+            for name in ("QK_LAYER_MOD", "QK_ONE_SHOT_MOD", "QK_TAP_DANCE", "QK_MACRO", "QK_KB", "QK_USER")
+        ):
             return True
         return any(start <= code <= start + 0x1F for start in _LAYER_KEYS.values())
 
@@ -282,7 +303,8 @@ class Keycodes:
 
         Takes KC_ and JP_ names, the keyboard's own keycodes, _______ and
         XXXXXXX, hex numbers, and the usual wrappers: LT(layer,kc), MO(layer),
-        LCTL_T(kc), MT(mods,kc), S(kc), LCTL(kc), LM(layer,mods), OSM(mods).
+        LCTL_T(kc), MT(mods,kc), S(kc), LCTL(kc), LM(layer,mods), OSM(mods),
+        TD(n).
         A layer is a number or one of the names in `layers`.
         """
         text = str(text).strip()
@@ -331,6 +353,11 @@ class Keycodes:
         if func == "OSM":
             need(1)
             return _R["QK_ONE_SHOT_MOD"] | _parse_mods(args[0])
+        if func == "TD":
+            need(1)
+            if not args[0].isdigit() or int(args[0]) > 0xFF:
+                raise KeycodeError("TD() takes a tap dance number, 0 to 255")
+            return _R["QK_TAP_DANCE"] | int(args[0])
         if func.endswith("_T") and _MOD_ALIASES.get(func[:-2], func[:-2]) in MODS:
             need(1)
             return _R["QK_MOD_TAP"] | MODS[_MOD_ALIASES.get(func[:-2], func[:-2])] << 8 | basic(args[0])

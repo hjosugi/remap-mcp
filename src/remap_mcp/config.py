@@ -10,6 +10,7 @@ in the working directory, ~/.config/remap-mcp/config.toml. No file is fine.
     [keyboards."5957:0100"]          # by USB vendor:product id
     layers = ["BASE", "MOUSE", "LOWER", "RAISE", "ADJUST"]
     firmware = "firmware/keyboard.hex"   # what remap_flash_firmware writes by default
+    layout_options = { "Ball availability" = "Right" }   # used when the keyboard cannot be asked
     [keyboards."5957:0100".notes]        # a sentence under a layer's name in drawings
     1 = "Turns on while the trackball moves"
     [keyboards."5957:0100".keycaps]      # what is printed on a cap, by "row,col"
@@ -36,6 +37,7 @@ class KeyboardSettings:
     notes: dict[int, str] = field(default_factory=dict)
     keycaps: dict[str, str] = field(default_factory=dict)
     firmware: Path | None = None
+    layout_options: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -88,6 +90,7 @@ def load(path: Path | None = None) -> Config:
                     notes={int(number): str(note) for number, note in entry.get("notes", {}).items()},
                     keycaps={str(key): str(cap) for key, cap in entry.get("keycaps", {}).items()},
                     firmware=resolve(entry["firmware"]) if "firmware" in entry else None,
+                    layout_options={str(k): str(v) for k, v in entry.get("layout_options", {}).items()},
                 )
         except (TypeError, ValueError, AttributeError) as error:
             raise ConfigError(f"{path}: {error}") from None

@@ -26,6 +26,29 @@ class RemapError(Exception):
     """The request cannot be done; the message says what to do instead."""
 
 
+# Everything below may raise these; each message is written for the person
+# (or model) who made the request, so callers show it as it is.
+ERRORS = (
+    RemapError,
+    via.ViaError,
+    hid.HidError,
+    bootloader.BootloaderError,
+    definition.DefinitionError,
+    firmware.FirmwareError,
+    macros.MacroError,
+    KeycodeError,
+)
+
+
+def _is_json(path: Path) -> bool:
+    """A keymap saved by save_keymap(), whatever the file is called."""
+    try:
+        with open(path, "rb") as file:
+            return file.read(64).lstrip().startswith(b"{")
+    except OSError:
+        return False
+
+
 @dataclass
 class Board:
     """A keyboard this server knows the shape of."""
@@ -53,8 +76,8 @@ class Board:
 def _reset_help(board: Board) -> str:
     return (
         f"Ask the user to put the {board.definition.name} into its bootloader: press the reset button twice "
-        "quickly on the half that has the USB cable (or press a Boot / QK_BOOT key), then call this tool again "
-        "within a few seconds, or call it first and have them press reset while it waits."
+        "quickly on the half that has the USB cable, or press a Boot (QK_BOOT) key of the keymap. The bootloader "
+        "stays for 8 seconds, so call this tool first and have them press while it waits."
     )
 
 
@@ -122,8 +145,29 @@ class Remap:
         known = {item.usb_id for item in self.definitions()}
         return [item for item in hid.interfaces() if item.raw and item.usb_id not in known]
 
-    def board(self, keyboard: str | None = None, need_via: bool = True) -> Board:
-        """The keyboard a tool call means: by name or USB id, or the only one."""
+    def _board_for_file(self, path: str) -> Board | None:
+        """The keyboard a file is for, read from the file itself: the USB
+        product name inside a firmware, or the usb_id of a saved keymap."""
+        target = Path(path).expanduser()
+        if not target.is_file():
+            return None
+        if _is_json(target):
+            try:
+                usb_id = str(json.loads(target.read_text()).get("usb_id", "")).lower()
+            except (OSError, ValueError, AttributeError):
+                return None
+            matches = [item for item in self.definitions() if item.usb_id == usb_id]
+        else:
+            try:
+                image = firmware.load(target)
+            except firmware.FirmwareError:
+                return None
+            matches = [item for item in self.definitions() if firmware.names_product(image, item.name)]
+        return self._board(matches[0]) if len(matches) == 1 else None
+
+    def board(self, keyboard: str | None = None, need_via: bool = True, file: str | None = None) -> Board:
+        """The keyboard a tool call means: by name or USB id, or the only one
+        connected. With nothing connected, a `file` being read says which."""
         boards = [board for board in self.boards() if board.connected]
         if keyboard:
             wanted = self._definition_named(keyboard).usb_id
@@ -132,6 +176,10 @@ class Remap:
                 if need_via:
                     raise RemapError(f"{self._definition_named(keyboard).name} is not connected. Check the USB cable.")
                 return self._board(self._definition_named(keyboard))
+        if not boards and file and not need_via:
+            detected = self._board_for_file(file)
+            if detected is not None:
+                return detected
         if not boards:
             unknown = self.unknown_via_keyboards()
             if unknown:
@@ -165,10 +213,10 @@ class Remap:
         return via.Via(connection, board.definition.rows, board.definition.cols)
 
     def choices(self, board: Board, keyboard: via.Via | None = None) -> list[int]:
-        """The layout option choices stored in the keyboard (all first choices
-        when it cannot be asked)."""
+        """The layout option choices: what the keyboard has stored, or, when
+        it cannot be asked, what the settings file says (else all first)."""
         if keyboard is None:
-            return [0] * len(board.definition.options)
+            return self._choices_from_labels(board, board.settings.layout_options)
         return board.definition.choices(keyboard.layout_options())
 
     # Keyboards
@@ -234,54 +282,60 @@ class Remap:
             raise RemapError(f"{path} is not a keymap saved by remap_save_keymap: {error}") from None
         return keymap
 
-    def load_keymap(self, board: Board, source: str) -> tuple[list[list[int]], str, list[int]]:
+    def _saved(self, path: Path) -> dict:
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            raise RemapError(f"{path} is not JSON: {error}") from None
+        if not isinstance(saved, dict) or not isinstance(saved.get("layers"), list):
+            raise RemapError(f"{path} is not a keymap saved by remap_save_keymap")
+        return saved
+
+    def load_keymap(self, board: Board, source: str) -> tuple[list[list[int]], dict, list[int]]:
         """(keymap, where it came from, layout option choices).
 
         source: "keyboard", or the path of a saved keymap (.json), a
-        firmware (.hex) or a flash dump (.bin).
+        firmware (.hex) or a flash dump (.bin). The origin is what
+        render.describe() turns into a sentence.
         """
+        today = date.today().isoformat()
         if source == "keyboard":
             with self.open(board) as keyboard:
-                return (
-                    keyboard.keymap(),
-                    f"read from the keyboard on {date.today().isoformat()}",
-                    self.choices(board, keyboard),
-                )
+                origin = {"kind": "keyboard", "name": board.definition.name, "date": today}
+                return keyboard.keymap(), origin, self.choices(board, keyboard)
         path = Path(source).expanduser()
         if not path.is_file():
             raise RemapError(
                 f"{path} does not exist. `source` is 'keyboard' or the path of a .json, .hex or .bin file."
             )
-        choices = [0] * len(board.definition.options)
+        choices = self.choices(board)
         if board.has_via and board.connected:
             with self.open(board) as keyboard:
                 choices = self.choices(board, keyboard)
-        if path.suffix == ".json":
-            try:
-                saved = json.loads(path.read_text())
-            except ValueError as error:
-                raise RemapError(f"{path} is not JSON: {error}") from None
+        if _is_json(path):
+            saved = self._saved(path)
             if "layout_options" in saved:
                 choices = self._choices_from_labels(board, saved["layout_options"])
-            return self._keymap_from_json(board, saved, path), f"{path.name}, saved {saved.get('saved', '?')}", choices
+            origin = {"kind": "saved", "name": path.name, "date": str(saved.get("saved", "?"))}
+            return self._keymap_from_json(board, saved, path), origin, choices
         try:
             keymap = firmware.find_keymap(firmware.load(path), board.definition, board.keycodes)
         except firmware.FirmwareError as error:
             raise RemapError(str(error)) from None
-        return keymap, f"the keymap compiled into {path.name}", choices
+        return keymap, {"kind": "firmware", "name": path.name, "date": today}, choices
 
     def get_keymap(
         self, keyboard: str | None = None, source: str = "keyboard", layers: list[str | int] | None = None
     ) -> dict:
-        board = self.board(keyboard, need_via=source == "keyboard")
-        keymap, where, choices = self.load_keymap(board, source)
+        board = self.board(keyboard, need_via=source == "keyboard", file=source)
+        keymap, origin, choices = self.load_keymap(board, source)
         names = board.layer_names(len(keymap))
         wanted = self._layers(board, layers, len(keymap))
         rows = board.definition.physical_rows(choices)
         return {
             "keyboard": board.definition.name,
             "usb_id": board.usb_id,
-            "source": where,
+            "source": render.describe(origin),
             "layer_count": len(keymap),
             "rows": [[key.id for key in row] for row in rows],
             "layers": [
@@ -334,21 +388,34 @@ class Remap:
                 except (definition.DefinitionError, KeycodeError) as error:
                     raise RemapError(f"change {number}: {error}") from None
                 planned.append((layer, key, code))
-            done = []
-            for layer, key, code in planned:
-                index = board.definition.index(key)
-                old = device.get(layer, index)
-                if old != code:
-                    device.set(layer, index, code)
-                done.append(
-                    {
-                        "layer": layer,
-                        "key": key.id,
-                        "old": board.keycodes.name(old),
-                        "new": board.keycodes.name(code),
-                        "changed": old != code,
-                    }
-                )
+            done: list[dict] = []
+            applied: list[tuple[int, int, int]] = []  # layer, index, the keycode before
+            try:
+                for layer, key, code in planned:
+                    index = board.definition.index(key)
+                    old = device.get(layer, index)
+                    if old != code:
+                        device.set(layer, index, code)
+                        applied.append((layer, index, old))
+                    done.append(
+                        {
+                            "layer": layer,
+                            "key": key.id,
+                            "old": board.keycodes.name(old),
+                            "new": board.keycodes.name(code),
+                            "changed": old != code,
+                        }
+                    )
+            except via.ViaError as error:
+                # The keyboard stopped cooperating halfway: put back what was written.
+                try:
+                    for layer, index, old in reversed(applied):
+                        device.set(layer, index, old)
+                    state = f"the {len(applied)} written before it were undone" if applied else "nothing was changed"
+                except via.ViaError:
+                    kept = ", ".join(f"layer {item['layer']} key {item['key']}" for item in done if item["changed"])
+                    state = f"these changes could not be undone and are in the keyboard: {kept}"
+                raise RemapError(f"change {len(done) + 1} failed ({error}); {state}") from None
         return done
 
     def search_keycodes(self, query: str = "", limit: int = 40, keyboard: str | None = None) -> dict:
@@ -367,14 +434,14 @@ class Remap:
         title: str | None = None,
     ) -> tuple[str, list[str]]:
         """(SVG text, problems) for a drawing of the keymap."""
-        board = self.board(keyboard, need_via=source == "keyboard")
-        keymap, where, choices = self.load_keymap(board, source)
+        board = self.board(keyboard, need_via=source == "keyboard", file=source)
+        keymap, origin, choices = self.load_keymap(board, source)
         return render.svg(
             keymap,
             board.definition,
             board.keycodes,
             title or board.definition.name,
-            where,
+            render.describe(origin, self.config.language),
             board.settings.layers or None,
             board.settings.notes,
             board.settings.keycaps,
@@ -383,7 +450,7 @@ class Remap:
         )
 
     def save_keymap(self, path: str, keyboard: str | None = None, source: str = "keyboard") -> dict:
-        board = self.board(keyboard, need_via=source == "keyboard")
+        board = self.board(keyboard, need_via=source == "keyboard", file=source)
         keymap, _, choices = self.load_keymap(board, source)
         found = board.definition
         data: dict = {
@@ -412,42 +479,57 @@ class Remap:
         return {"path": str(target), "layers": len(keymap), "keys_per_layer": len(data["layers"][0])}
 
     def restore_keymap(self, source: str, keyboard: str | None = None) -> dict:
-        """Make the keyboard's keymap equal to a saved one (or a firmware's)."""
+        """Make the keyboard's keymap equal to a saved one (or a firmware's).
+
+        A saved keymap also brings its macros back. Everything in the file is
+        checked before the first key is written.
+        """
         if source == "keyboard":
-            raise RemapError("`source` must be a file: a saved keymap (.json), a firmware (.hex) or a dump (.bin)")
+            raise RemapError("`source` must be a file: a saved keymap, a firmware (.hex) or a dump (.bin)")
         board = self.board(keyboard)
-        keymap, where, _ = self.load_keymap(board, source)
+        keymap, origin, _ = self.load_keymap(board, source)
         found = board.definition
         by_index = {found.index(key): key for key in found.keys if key.row is not None}
+        path = Path(source).expanduser()
+        saved = self._saved(path) if _is_json(path) else {}
         with self.open(board) as device:
             current = device.keymap()
-            # Positions the file does not mention keep what the keyboard has.
-            if Path(source).suffix == ".json":
-                saved = json.loads(Path(source).expanduser().read_text())
-                for number, layer in enumerate(saved["layers"][: len(current)]):
-                    mentioned = {int(p.split(",")[0]) * found.cols + int(p.split(",")[1]) for p in layer}
-                    keymap[number] = [
-                        code if i in mentioned else current[number][i] for i, code in enumerate(keymap[number])
-                    ]
+            if len(keymap) > len(current):
+                raise RemapError(f"the file has {len(keymap)} layers, and the keyboard has {len(current)}")
+            # Positions a saved keymap does not mention keep what the keyboard has.
+            for number, layer in enumerate(saved.get("layers", [])):
+                mentioned = {int(p.split(",")[0]) * found.cols + int(p.split(",")[1]) for p in layer}
+                keymap[number] = [
+                    code if i in mentioned else current[number][i] for i, code in enumerate(keymap[number])
+                ]
+            macro_data = None
+            if "macros" in saved:
+                count, room = device.macro_count(), len(device.macro_buffer())
+                texts = ([str(text) for text in saved["macros"]] + [""] * count)[:count]
+                try:
+                    macro_data = macros.join([macros.encode(text, board.keycodes) for text in texts])
+                except macros.MacroError as error:
+                    raise RemapError(f"a macro in {path.name} cannot be stored: {error}") from None
+                if len(macro_data) > room:
+                    raise RemapError(
+                        f"the macros in {path.name} take {len(macro_data)} bytes, and the keyboard has room for {room}"
+                    )
             changes = device.write(keymap)
-        out = {
-            "source": where,
-            "changed": [
-                {
-                    "layer": layer,
-                    "key": by_index[index].id,
-                    "old": board.keycodes.name(old),
-                    "new": board.keycodes.name(new),
-                }
-                for layer, index, old, new in changes
-                if index in by_index
-            ],
-        }
-        if Path(source).suffix == ".json" and "macros" in saved:
-            current_macros = self.get_macros(keyboard)["macros"]
-            wanted = (list(saved["macros"]) + [""] * len(current_macros))[: len(current_macros)]
-            if wanted != current_macros:
-                self._write_macros(board, wanted)
+            out: dict = {
+                "source": render.describe(origin),
+                "changed": [
+                    {
+                        "layer": layer,
+                        "key": by_index[index].id,
+                        "old": board.keycodes.name(old),
+                        "new": board.keycodes.name(new),
+                    }
+                    for layer, index, old, new in changes
+                    if index in by_index
+                ],
+            }
+            if macro_data is not None and macro_data.ljust(room, b"\0") != device.macro_buffer():
+                device.set_macro_buffer(macro_data)
                 out["macros_restored"] = True
         return out
 
@@ -509,7 +591,7 @@ class Remap:
             for channel in via.LIGHTING:
                 try:
                     channels[channel] = device.lighting(channel)
-                except via.ViaError:
+                except via.ViaUnsupported:
                     continue  # this firmware has no such lighting
         return {"keyboard": board.definition.name, "channels": channels}
 
@@ -524,15 +606,12 @@ class Remap:
         with self.open(board) as device:
             try:
                 device.lighting(channel)
-            except via.ViaError:
+            except via.ViaUnsupported:
                 raise RemapError(
                     f"this firmware has no {channel} lighting; remap_get_lighting shows what it has"
                 ) from None
-            try:
-                for name, value in values.items():
-                    device.set_lighting(channel, name, value)
-            except via.ViaError as error:
-                raise RemapError(str(error)) from None
+            for name, value in values.items():
+                device.set_lighting(channel, name, value)
             return {"keyboard": board.definition.name, "channel": channel, "values": device.lighting(channel)}
 
     # Macros
@@ -550,15 +629,9 @@ class Remap:
         }
 
     def _write_macros(self, board: Board, texts: list[str]) -> None:
-        try:
-            data = macros.join([macros.encode(text, board.keycodes) for text in texts])
-        except macros.MacroError as error:
-            raise RemapError(str(error)) from None
+        data = macros.join([macros.encode(text, board.keycodes) for text in texts])
         with self.open(board) as device:
-            try:
-                device.set_macro_buffer(data)
-            except via.ViaError as error:
-                raise RemapError(str(error)) from None
+            device.set_macro_buffer(data)
 
     def set_macro(self, index: int, text: str, keyboard: str | None = None) -> dict:
         board = self.board(keyboard)
@@ -600,7 +673,7 @@ class Remap:
     # Firmware
 
     def inspect_firmware(self, path: str, keyboard: str | None = None, compare_with: str | None = None) -> dict:
-        board = self.board(keyboard, need_via=False)
+        board = self.board(keyboard, need_via=False, file=path)
         try:
             image = firmware.load(path)
         except firmware.FirmwareError as error:
@@ -634,26 +707,34 @@ class Remap:
 
     def _enter_bootloader(self, board: Board, wait: float, progress: Progress) -> bootloader.Caterina:
         if board.simulated is not None:
+            # Nobody can press a simulated reset button, so it presses itself.
             board.simulated.in_bootloader = True
             self.simulated_bootloader = self.simulated_bootloader or simulator.SimulatedCaterina()
             self.simulated_bootloader.left = False
             return bootloader.Caterina(self.simulated_bootloader)
         before = set(bootloader.serial_ports())
+        restarting = False
         if board.connected and board.has_via:
-            progress("asking the keyboard to restart into its bootloader")
             with self.open(board) as device:
-                device.bootloader()
+                restarting = device.bootloader()
+        if restarting:
+            progress("the keyboard is restarting into its bootloader")
         else:
-            progress(f"waiting up to {wait:.0f} s for the bootloader: the reset button must be pressed twice now")
-        device_path = bootloader.wait_for_port(before, wait)
+            # Current QMK has no VIA command for this: it takes a key press.
+            progress(
+                f"waiting up to {wait:.0f} s for the bootloader: press the reset button twice now "
+                "(or a Boot key of the keymap)"
+            )
+        device_path = bootloader.find_port(before, wait)
         if device_path is None:
             raise RemapError(f"no bootloader appeared within {wait:.0f} seconds. " + _reset_help(board))
         progress(f"bootloader found on {device_path}")
+        caterina = bootloader.Caterina(bootloader.open_port(device_path))
         try:
-            caterina = bootloader.Caterina(bootloader.open_port(device_path))
             caterina.identify()
-        except bootloader.BootloaderError as error:
-            raise RemapError(str(error)) from None
+        except bootloader.BootloaderError:
+            caterina.close()
+            raise
         return caterina
 
     def _after_bootloader(self, board: Board, image: bytes | None = None) -> bool:
@@ -668,9 +749,11 @@ class Remap:
                 except firmware.FirmwareError:
                     pass
             return True
-        found = hid.wait_for(board.definition.vendor_id, board.definition.product_id, 15)
-        time.sleep(1.0)  # the firmware needs a moment before it answers
-        return any(item.raw for item in found)
+        vendor, product = board.definition.vendor_id, board.definition.product_id
+        if not hid.wait_for(vendor, product, 15):
+            return False
+        time.sleep(1.5)  # its interfaces do not all appear at once, and the firmware needs a moment
+        return any(item.raw for item in hid.wait_for(vendor, product, 0))
 
     def flash_firmware(
         self,
@@ -680,7 +763,7 @@ class Remap:
         force: bool = False,
         progress: Progress = lambda message: None,
     ) -> dict:
-        board = self.board(keyboard, need_via=False)
+        board = self.board(keyboard, need_via=False, file=path)
         source = Path(path).expanduser() if path else board.settings.firmware
         if source is None:
             raise RemapError("pass `path`: the .hex file to write (no default firmware is set for this keyboard)")
@@ -705,8 +788,6 @@ class Remap:
             progress(f"writing {len(image)} bytes")
             caterina.write_flash(image, progress)
             caterina.leave()
-        except bootloader.BootloaderError as error:
-            raise RemapError(str(error)) from None
         finally:
             caterina.close()
         progress("waiting for the keyboard to come back")
@@ -746,8 +827,6 @@ class Remap:
             flash = caterina.read(b"F", bootloader.FLASH_SIZE, progress)
             eeprom = caterina.read(b"E", bootloader.EEPROM_SIZE)
             caterina.leave()
-        except bootloader.BootloaderError as error:
-            raise RemapError(str(error)) from None
         finally:
             caterina.close()
         (target / "flash.bin").write_bytes(flash)

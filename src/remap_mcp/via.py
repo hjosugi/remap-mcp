@@ -10,7 +10,6 @@ Reference: quantum/via.h and quantum/via.c in QMK.
 
 from __future__ import annotations
 
-import contextlib
 import struct
 import time
 
@@ -57,6 +56,10 @@ class ViaError(Exception):
     """The keyboard did not do what was asked; the message says why."""
 
 
+class ViaUnsupported(ViaError):
+    """The firmware answered that it does not know the command."""
+
+
 class Via:
     """One keyboard. `layer_size` is rows x cols of its switch matrix."""
 
@@ -78,6 +81,7 @@ class Via:
         """Send a report and return the reply whose first `echo` bytes match."""
         data = bytes(request)
         echo = len(data) if echo is None else echo
+        sent = data.ljust(REPORT_SIZE, b"\0")
         try:
             self.connection.write(data)
             deadline = time.monotonic() + timeout
@@ -85,10 +89,14 @@ class Via:
                 reply = self.connection.read(left)
                 if reply is None:
                     break
-                if reply[:1] == bytes([UNHANDLED]) and reply[1:echo] == data[1:echo]:
-                    raise ViaError(f"this firmware does not support VIA command 0x{data[0]:02X}")
+                reply = reply.ljust(REPORT_SIZE, b"\0")[:REPORT_SIZE]
+                # An unknown command comes back whole with its first byte set
+                # to 0xFF. Comparing the whole report keeps another program's
+                # refusal from being taken for ours.
+                if reply[0] == UNHANDLED and reply[1:] == sent[1:]:
+                    raise ViaUnsupported(f"this firmware does not support VIA command 0x{data[0]:02X}")
                 if reply[:echo] == data[:echo]:
-                    return reply.ljust(REPORT_SIZE, b"\0")
+                    return reply
         except HidError as error:
             raise ViaError(str(error)) from None
         raise ViaError("no reply from the keyboard; is it still plugged in?")
@@ -195,6 +203,7 @@ class Via:
 
     def lighting(self, channel: str) -> dict[str, int | list[int]]:
         """The channel's values: brightness, effect, ... (0-255; color is [hue, saturation])."""
+        self.require_modern()  # these commands meant something else before protocol 11
         number, values = LIGHTING[channel]
         out: dict[str, int | list[int]] = {}
         for name, (value_id, size) in values.items():
@@ -203,6 +212,7 @@ class Via:
         return out
 
     def set_lighting(self, channel: str, name: str, value: int | list[int], save: bool = True) -> None:
+        self.require_modern()
         number, values = LIGHTING[channel]
         value_id, size = values[name]
         data = [value] if isinstance(value, int) else list(value)
@@ -216,6 +226,7 @@ class Via:
     # Macros
 
     def macro_count(self) -> int:
+        self.require_modern()  # older firmware stores macros in another encoding
         return self.call(MACRO_GET_COUNT)[1]
 
     def macro_buffer(self) -> bytes:
@@ -229,22 +240,35 @@ class Via:
         return bytes(data)
 
     def set_macro_buffer(self, data: bytes) -> None:
+        self.require_modern()
         reply = self.call(MACRO_GET_BUFFER_SIZE)
         total = reply[1] << 8 | reply[2]
         if len(data) > total:
             raise ViaError(f"the macros take {len(data)} bytes, and the keyboard has room for {total}")
         data = data.ljust(total, b"\0")
-        # Like VIA: mark the buffer unfinished while writing, so a macro key
-        # pressed halfway does not play half-written bytes.
-        self.call(MACRO_SET_BUFFER, (total - 1) >> 8, (total - 1) & 0xFF, 1, 0xFF)
-        for offset in range(0, total - 1, CHUNK):
-            count = min(CHUNK, total - 1 - offset)
-            self.call(MACRO_SET_BUFFER, offset >> 8, offset & 0xFF, count, *data[offset : offset + count])
-        self.call(MACRO_SET_BUFFER, (total - 1) >> 8, (total - 1) & 0xFF, 1, data[total - 1])
+        last = ((total - 1) >> 8, (total - 1) & 0xFF, 1)
+        # Like VIA: a non-zero last byte marks the buffer as being written, so
+        # a macro key pressed halfway does not play half-written bytes. The
+        # firmware plays no macro at all until that byte is zero again, so it
+        # is put back even when a write in between fails.
+        self.call(MACRO_SET_BUFFER, *last, 0xFF)
+        try:
+            for offset in range(0, total - 1, CHUNK):
+                count = min(CHUNK, total - 1 - offset)
+                self.call(MACRO_SET_BUFFER, offset >> 8, offset & 0xFF, count, *data[offset : offset + count])
+        finally:
+            self.call(MACRO_SET_BUFFER, *last, data[total - 1])
 
     # Bootloader
 
-    def bootloader(self) -> None:
-        """Restart into the bootloader. The keyboard disappears from USB."""
-        with contextlib.suppress(ViaError):  # it may be gone before the reply arrives
+    def bootloader(self) -> bool:
+        """Ask the firmware to restart into its bootloader. False when it
+        refuses: QMK dropped this command from VIA in 0.19, so current
+        firmware only has it if its keymap adds it back."""
+        try:
             self.call(BOOTLOADER_JUMP, timeout=0.5)
+        except ViaUnsupported:
+            return False
+        except ViaError:
+            pass  # gone before it could answer
+        return True

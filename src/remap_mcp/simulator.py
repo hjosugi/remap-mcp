@@ -20,8 +20,18 @@ MACRO_BYTES = 128
 class SimulatedKeyboard:
     """State of the fake keyboard; `connect()` gives a Connection to it."""
 
-    def __init__(self, rows: int, cols: int, keymap: list[list[int]], protocol: int = PROTOCOL):
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        keymap: list[list[int]],
+        protocol: int = PROTOCOL,
+        bootloader_jump: bool = False,
+    ):
         self.rows, self.cols, self.protocol = rows, cols, protocol
+        # QMK took the jump command out of VIA in 0.19; only firmware whose
+        # keymap handles it (or older firmware) restarts on request.
+        self.bootloader_jump = bootloader_jump
         self.default = [list(layer) for layer in keymap]
         self.keymap = [list(layer) for layer in keymap]
         self.layout_options = 0
@@ -55,13 +65,16 @@ class SimulatedKeyboard:
                 data[start : start + width] = bits.to_bytes(width, "big")
                 start += width
         elif command == 0x03 and args[0] == 0x02:
-            self.layout_options = struct.unpack_from(">I", args, 1)[0]
+            # VIA_EEPROM_LAYOUT_OPTIONS_SIZE is one byte unless a keyboard asks for more.
+            self.layout_options = struct.unpack_from(">I", args, 1)[0] & 0xFF
         elif command == 0x04:
             layer, row, col = args[0], args[1], args[2]
-            data[4:6] = struct.pack(">H", self.keymap[layer][row * self.cols + col])
+            inside = layer < len(self.keymap) and row < self.rows and col < self.cols
+            data[4:6] = struct.pack(">H", self.keymap[layer][row * self.cols + col] if inside else 0)
         elif command == 0x05:
             layer, row, col = args[0], args[1], args[2]
-            self.keymap[layer][row * self.cols + col] = args[3] << 8 | args[4]
+            if layer < len(self.keymap) and row < self.rows and col < self.cols:  # else ignored, as in dynamic_keymap.c
+                self.keymap[layer][row * self.cols + col] = args[3] << 8 | args[4]
         elif command == 0x06:
             self.keymap = [list(layer) for layer in self.default]
         elif command in (0x07, 0x08, 0x09) and args[0] == 2:  # rgblight only
@@ -75,7 +88,7 @@ class SimulatedKeyboard:
             else:
                 value = self.lighting[key]
                 data[3 : 3 + len(value)] = bytes(value)
-        elif command == 0x0B:
+        elif command == 0x0B and self.bootloader_jump:
             self.in_bootloader = True
             return None  # gone before it can answer
         elif command == 0x0C:

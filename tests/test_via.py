@@ -77,7 +77,14 @@ def test_replies_meant_for_others_are_skipped(pair):
     _, device = pair
     connection = device.connection
     connection.replies.append(bytes([0xC0, 1, 2]).ljust(32, b"\0"))  # another program's reply
+    connection.replies.append(bytes([0xFF, 0x14, 0, 0, 1]).ljust(32, b"\0"))  # a refusal of its command
     assert device.layer_count() == 3
+
+
+def test_a_refused_command_is_told_apart_from_silence(pair):
+    _, device = pair
+    with pytest.raises(via.ViaUnsupported, match="does not support VIA command 0x15"):
+        device.call(0x15, 0, 0, 0)
 
 
 def test_no_reply(pair):
@@ -87,7 +94,55 @@ def test_no_reply(pair):
         device.call(0x11, timeout=0.01)
 
 
-def test_bootloader_jump(pair):
+def test_current_firmware_refuses_the_bootloader_jump(pair):
     keyboard, device = pair
-    device.bootloader()
+    assert device.bootloader() is False  # QMK 0.19 and later: via.c has no such command
+    assert not keyboard.in_bootloader
+
+
+def test_firmware_that_has_the_bootloader_jump():
+    keyboard = simulator.SimulatedKeyboard(4, 12, [[4] * 48], bootloader_jump=True)
+    assert via.Via(keyboard.connect(), 4, 12).bootloader() is True
     assert keyboard.in_bootloader
+
+
+@pytest.mark.parametrize(("rows", "cols"), [(6, 12), (20, 9), (3, 20), (2, 30)])
+def test_switches_of_wide_and_tall_matrices(rows, cols):
+    """Rows take one to four bytes, and a tall matrix needs several reports."""
+    keyboard = simulator.SimulatedKeyboard(rows, cols, [[4] * rows * cols])
+    device = via.Via(keyboard.connect(), rows, cols)
+    keyboard.pressed = {0, cols - 1, cols, rows * cols - 1, (rows - 1) * cols + 8 % cols}
+    assert device.pressed() == sorted(keyboard.pressed)
+
+
+def test_switches_before_protocol_12_have_no_row_offset():
+    keyboard = simulator.SimulatedKeyboard(4, 12, [[4] * 48], protocol=11)
+    device = via.Via(keyboard.connect(), 4, 12)
+    keyboard.pressed = {1, 13, 47}
+    assert device.pressed() == [1, 13, 47]
+    tall = simulator.SimulatedKeyboard(20, 9, [[4] * 180], protocol=11)
+    with pytest.raises(via.ViaError, match="needs VIA protocol 12"):
+        via.Via(tall.connect(), 20, 9).pressed()
+
+
+def test_a_position_outside_the_matrix_reads_as_no_key(pair):
+    _, device = pair
+    assert device.call(via.GET_KEYCODE, 9, 0, 0)[4:6] == b"\0\0"
+
+
+def test_macros_play_again_after_a_failed_write(pair):
+    """The firmware plays no macro while the buffer's last byte is not zero."""
+    keyboard, device = pair
+    handle, writes = keyboard.handle, []
+
+    def flaky(report):
+        if report[0] == via.MACRO_SET_BUFFER:
+            writes.append(report)
+            if len(writes) == 3:
+                return None  # one write gets no answer
+        return handle(report)
+
+    keyboard.handle = flaky
+    with pytest.raises(via.ViaError, match="no reply"):
+        device.set_macro_buffer(b"abc\0")
+    assert keyboard.macros[-1] == 0

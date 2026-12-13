@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 
 BUNDLED = Path(__file__).parent / "data/definitions"
@@ -32,6 +33,8 @@ class Key:
     rx: float = 0.0
     ry: float = 0.0
     option: tuple[int, int] | None = None  # (layout option, choice) this key belongs to
+    x2: float = 0.0  # offset of the second rectangle of an ISO-like key
+    y2: float = 0.0
 
     @property
     def id(self) -> str:
@@ -86,10 +89,12 @@ class Definition:
 
     def choices(self, value: int) -> list[int]:
         """The choice of each layout option from the number the keyboard stores.
-        The last option sits in the lowest bits."""
+        The last option sits in the lowest bits. A number that names no
+        choice (never set, or set for another definition) counts as the first."""
         picked, shift = [], 0
-        for bits in reversed(self.option_bits()):
-            picked.append((value >> shift) & ((1 << bits) - 1))
+        for bits, option in zip(reversed(self.option_bits()), reversed(self.options)):
+            choice = (value >> shift) & ((1 << bits) - 1)
+            picked.append(choice if choice < len(option) - 1 else 0)
             shift += bits
         return picked[::-1]
 
@@ -103,7 +108,8 @@ class Definition:
     def layout(self, choices: list[int] | None = None, decorations: bool = False) -> list[Key]:
         """The keys that exist with these layout option choices (default: the
         first choice of each). In a KLE drawing the keys of another choice are
-        drawn somewhere else, so they are moved onto the place of choice 0.
+        drawn somewhere else; like VIA, they are moved so that the group's
+        pivot key lands on the pivot key of the first choice.
         decorations: also return spots without a switch.
         """
         choices = list(choices or [])
@@ -120,40 +126,44 @@ class Definition:
                 base = [k for k in self.keys if k.option == (option, 0)]
                 mine = [k for k in self.keys if k.option == (option, choice)]
                 if base:
-                    dx = min(k.x for k in base) - min(k.x for k in mine)
-                    dy = min(k.y for k in base) - min(k.y for k in mine)
-                    key = Key(key.row, key.col, key.x + dx, key.y + dy, key.w, key.h, key.r, key.rx, key.ry, key.option)
+                    (bx, by), (mx, my) = _pivot(base), _pivot(mine)
+                    key = replace(key, x=key.x + bx - mx, y=key.y + by - my)
             out.append(key)
         return out if decorations else [key for key in out if key.row is not None]
 
     def physical_rows(self, choices: list[int] | None = None) -> list[list[Key]]:
         """The keys as rows a person would read: top to bottom, left to right.
 
-        Columns are often staggered by a good part of a key, so rows cannot be
-        cut by height alone. The row heights are taken from the columns that
-        have the most keys, and each key joins the row nearest to its own
-        height.
+        Keys that share a rotation (a tilted half, a thumb cluster) are put
+        into rows in their own, untilted frame, where a row is a group of
+        keys starting at about the same height. Rows of different frames
+        that end up at the same height on the board are then joined.
         """
         keys = self.layout(choices)
         if not keys:
             return []
-        # Row heights come from the first choice of every option, which has
-        # the most keys; another choice only removes or moves a few.
-        columns: list[list[Key]] = []
-        for key in sorted(self.layout(), key=lambda key: key.center[0]):
-            if columns and key.center[0] - columns[-1][0].center[0] < 0.3:
-                columns[-1].append(key)
+        # Work on the first choice of every option as well: it has the most
+        # keys, so the rows do not shift when a choice removes a few.
+        wanted = {id(key) for key in keys}
+        everything = keys + [key for key in self.layout() if not any(_same_place(key, other) for other in keys)]
+        frames: dict[tuple[float, float, float], list[Key]] = {}
+        for key in everything:
+            frames.setdefault((key.r, key.rx, key.ry) if key.r else (0.0, 0.0, 0.0), []).append(key)
+        segments = sorted(
+            (segment for frame in frames.values() for segment in _frame_rows(frame)),
+            key=lambda segment: segment[0],
+        )
+        rows: list[tuple[list[float], list[Key]]] = []
+        for height, members in segments:
+            if rows and height - sum(rows[-1][0]) / len(rows[-1][0]) <= 0.5:
+                rows[-1][0].append(height)
+                rows[-1][1].extend(members)
             else:
-                columns.append([key])
-        tallest = max(len(column) for column in columns)
-        full = [sorted(key.center[1] for key in column) for column in columns if len(column) == tallest]
-        # Halfway between the highest and the lowest column, row by row.
-        heights = [(min(column[i] for column in full) + max(column[i] for column in full)) / 2 for i in range(tallest)]
-        rows: list[list[Key]] = [[] for _ in heights]
-        for key in keys:
-            nearest = min(range(len(heights)), key=lambda i: abs(heights[i] - key.center[1]))
-            rows[nearest].append(key)
-        return [sorted(row, key=lambda key: key.center[0]) for row in rows if row]
+                rows.append(([height], list(members)))
+        out = [
+            sorted((key for key in members if id(key) in wanted), key=lambda key: key.center[0]) for _, members in rows
+        ]
+        return [row for row in out if row]
 
     def find(self, position: str, choices: list[int] | None = None) -> Key:
         """The key at "row,col"."""
@@ -169,18 +179,103 @@ class Definition:
         raise DefinitionError(f"{self.name} has no key at {row},{col}; remap_get_keymap lists the keys")
 
 
+def _pivot(keys: list[Key]) -> tuple[float, float]:
+    """The point VIA lines layout option groups up by: the top-left corner of
+    the group's top-most (then left-most) key, on its upper rectangle."""
+    key = min(keys, key=lambda key: (key.y, key.x))
+    second = key.x > key.x + key.x2 if key.y2 == 0 else key.y2 < 0
+    return (key.x + key.x2, key.y + key.y2) if second else (key.x, key.y)
+
+
+def _same_place(a: Key, b: Key) -> bool:
+    return abs(a.x - b.x) < 0.01 and abs(a.y - b.y) < 0.01 and (a.r, a.rx, a.ry) == (b.r, b.rx, b.ry)
+
+
+def _row_heights(tops: list[float]) -> list[float] | None:
+    """The height of each row when the sorted key tops fall into clear rows:
+    groups whose members follow each other within 0.3 of a key, no group
+    taller than 0.55, and at least 0.45 between groups. None when they do
+    not (columns staggered by more than half a key)."""
+    groups: list[list[float]] = []
+    for top in tops:
+        if groups and top - groups[-1][-1] <= 0.3:
+            groups[-1].append(top)
+        else:
+            groups.append([top])
+    if any(group[-1] - group[0] > 0.55 for group in groups):
+        return None
+    if any(later[0] - earlier[-1] < 0.45 for earlier, later in pairwise(groups)):
+        return None
+    return [sum(group) / len(group) for group in groups]
+
+
+def _frame_rows(keys: list[Key]) -> list[tuple[float, list[Key]]]:
+    """Rows of keys that share one rotation, in that untilted frame, each
+    with the height on the board of its middle (after rotation).
+
+    A tall key belongs to the row it starts in, so rows go by the keys' tops.
+    Where columns are staggered by more than half a key the tops run into
+    each other; there the row heights are taken from the columns that have
+    the most keys, halfway between the highest and the lowest of them.
+    """
+    heights = _row_heights(sorted(key.y for key in keys))
+    if heights is None:
+        columns: list[list[Key]] = []
+        for key in sorted(keys, key=lambda key: key.x + key.w / 2):
+            if columns and (key.x + key.w / 2) - (columns[-1][0].x + columns[-1][0].w / 2) < 0.3:
+                columns[-1].append(key)
+            else:
+                columns.append([key])
+        tallest = max(len(column) for column in columns)
+        full = [sorted(key.y for key in column) for column in columns if len(column) == tallest]
+        heights = [(min(column[i] for column in full) + max(column[i] for column in full)) / 2 for i in range(tallest)]
+    rows: list[list[Key]] = [[] for _ in heights]
+    for key in keys:
+        rows[min(range(len(heights)), key=lambda i: abs(heights[i] - key.y))].append(key)
+    return [(sum(key.center[1] for key in row) / len(row), row) for row in rows if row]
+
+
 def _number(value: str | int) -> int:
     return int(value, 16) if isinstance(value, str) else int(value)
 
 
+# Where each legend of a key sits, by KLE's alignment flag `a` (kle-serial's
+# labelMap): position 0 is the top-left legend, 8 the bottom-right one.
+_LABEL_MAP = [
+    [0, 6, 2, 8, 9, 11, 3, 5, 1, 4, 7, 10],
+    [1, 7, -1, -1, 9, 11, 4, -1, -1, -1, -1, 10],
+    [3, -1, 5, -1, 9, 11, -1, -1, 4, -1, -1, 10],
+    [4, -1, -1, -1, 9, 11, -1, -1, -1, -1, -1, 10],
+    [0, 6, 2, 8, 10, -1, 3, 5, 1, 4, 7, -1],
+    [1, 7, -1, -1, 10, -1, 4, -1, -1, -1, -1, -1],
+    [3, -1, 5, -1, 10, -1, -1, -1, 4, -1, -1, -1],
+    [4, -1, -1, -1, 10, -1, -1, -1, -1, -1, -1, -1],
+]
+
+
+def _pair(text: str) -> tuple[int, int] | None:
+    parts = text.strip().split(",")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
 def parse_kle(rows: list) -> list[Key]:
-    """Keys from KLE's serialized form (the rules of kle-serial)."""
+    """Keys from KLE's serialized form, read the way VIA reads a definition:
+    the top-left legend is the matrix position "row,col", the bottom-right
+    one is "option,choice", and a decal (`d`) is decoration, not a key."""
     keys: list[Key] = []
     x = y = r = rx = ry = 0.0
+    align = 4
     for row in rows:
         if not isinstance(row, list):
             continue  # keyboard metadata
         w = h = 1.0
+        x2 = y2 = 0.0
+        decal = False
         for item in row:
             if isinstance(item, dict):
                 if "r" in item:
@@ -194,23 +289,25 @@ def parse_kle(rows: list) -> list[Key]:
                 x += float(item.get("x", 0))
                 y += float(item.get("y", 0))
                 w, h = float(item.get("w", w)), float(item.get("h", h))
+                x2, y2 = float(item.get("x2", x2)), float(item.get("y2", y2))
+                decal = bool(item.get("d", decal))
+                align = int(item.get("a", align))
                 continue
-            labels = str(item).split("\n")
-            position = labels[0].strip()
-            option = labels[3].strip() if len(labels) > 3 else ""
-            row_col: tuple[int | None, int | None] = (None, None)
-            if "," in position:
-                try:
-                    row_col = tuple(int(part) for part in position.split(","))  # type: ignore[assignment]
-                except ValueError:
-                    raise DefinitionError(f"key legend {position!r} is not 'row,col'") from None
-            picked = None
-            if "," in option:
-                picked = tuple(int(part) for part in option.split(","))
-            if row_col[0] is not None or picked is not None:
-                keys.append(Key(row_col[0], row_col[1], x, y, w, h, r, rx, ry, picked))  # type: ignore[arg-type]
+            legends = [""] * 12
+            for place, text in zip(_LABEL_MAP[align if 0 <= align < 8 else 4], str(item).split("\n")):
+                if place >= 0:
+                    legends[place] = text
+            position = None if decal else _pair(legends[0])
+            if legends[0].strip() and position is None and not decal and "," in legends[0]:
+                raise DefinitionError(f"key legend {legends[0]!r} is not 'row,col'")
+            option = _pair(legends[8])
+            if position is not None or option is not None:
+                row_, col_ = position if position is not None else (None, None)
+                keys.append(Key(row_, col_, x, y, w, h, r, rx, ry, option, x2, y2))
             x += w
             w = h = 1.0
+            x2 = y2 = 0.0
+            decal = False
         y += 1
         x = rx
     return keys

@@ -49,15 +49,24 @@ def serial_ports() -> dict[str, tuple[int, int]]:
     return {port.device: (port.vid, port.pid) for port in list_ports.comports() if port.vid is not None}
 
 
-def wait_for_port(before: set[str], seconds: float) -> str | None:
-    """The serial port that appears after `before` was taken, or None."""
+def find_port(before: set[str], seconds: float) -> str | None:
+    """The serial port of a Caterina bootloader, or None after `seconds`.
+
+    A port with one of the known Caterina USB ids counts even if it was
+    there before the call (the reset button was pressed first). Any other
+    port counts only if it appeared after `before` was taken; identify()
+    then checks that it really is Caterina.
+    """
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        new = [device for device in serial_ports() if device not in before]
-        if new:
-            return sorted(new)[0]
+    while True:
+        ports = serial_ports()
+        known = sorted(device for device, ids in ports.items() if ids in KNOWN_IDS)
+        new = sorted(device for device in ports if device not in before)
+        if known or new:
+            return (known or new)[0]
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(0.1)
-    return None
 
 
 def open_port(device: str) -> SerialPort:
@@ -85,8 +94,13 @@ class Caterina:
         self.port.close()
 
     def _ask(self, command: bytes, size: int) -> bytes:
-        self.port.write(command)
-        reply = self.port.read(size)
+        try:
+            self.port.write(command)
+            reply = self.port.read(size)
+        except OSError as error:  # serial.SerialException is one
+            raise BootloaderError(
+                f"lost the connection to the bootloader ({error}). Enter the bootloader again and retry."
+            ) from None
         if len(reply) != size:
             raise BootloaderError(
                 "the bootloader stopped answering (it leaves after 8 idle seconds). "
@@ -100,6 +114,11 @@ class Caterina:
 
     def identify(self) -> None:
         """Make sure this is Caterina on an ATmega32U4, and restart its clock."""
+        # Drop anything a modem prober sent the port an answer for.
+        discard = getattr(self.port, "reset_input_buffer", None)
+        if discard is not None:
+            with contextlib.suppress(OSError):
+                discard()
         name = self._ask(b"S", 7)
         if name != b"CATERIN":
             raise BootloaderError(

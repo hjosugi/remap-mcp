@@ -41,6 +41,9 @@ _TEXT = {
         "sentence": ". ",
         "held": "held",
         "none": "off",
+        "from_keyboard": "Read from the keyboard on {date}",
+        "from_saved": "{name}, saved {date}",
+        "from_firmware": "The keymap compiled into {name}",
         "key_layer": "Keys that switch layers (colour, plus “hold” or “while held”)",
         "key_shift": "Small legend at the top right: with Shift",
         "key_transparent": "Dashed outline: same as the layer below",
@@ -55,11 +58,20 @@ _TEXT = {
         "sentence": "。",
         "held": "押している",
         "none": "無効",
-        "key_layer": "レイヤーを切り替えるキー（色と「長押し」「押している間」の字で示す）",
+        "from_keyboard": "{date} に実機から読み出し",
+        "from_saved": "{name}（{date} に保存）",
+        "from_firmware": "{name} に入っているキーマップ",
+        "key_layer": "レイヤーを切り替えるキー（色と「長押し」「押す間」の字で示す）",
         "key_shift": "右上の小さい字は Shift を押したとき",
         "key_transparent": "点線の空きは下のレイヤーと同じ",
     },
 }
+
+
+def describe(origin: dict, language: str = "en") -> str:
+    """Where a keymap came from, as a sentence: origin is {"kind": "keyboard"
+    | "saved" | "firmware", "name", "date"}."""
+    return _TEXT[language]["from_" + origin["kind"]].format(**origin)
 
 
 def text_width(text: str, size: float) -> float:
