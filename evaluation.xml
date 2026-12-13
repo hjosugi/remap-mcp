@@ -1,0 +1,52 @@
+<!--
+  Questions to measure whether a model can use this server.
+
+  Run the server with the simulated keyboard and no settings file, so the
+  answers do not depend on hardware:
+
+      REMAP_MCP_SIMULATE=keyball61 remap-mcp     (from a directory without remap-mcp.toml)
+
+  Every question is read-only: none needs a tool that changes the keyboard.
+-->
+<evaluation>
+  <qa_pair>
+    <question>On the connected keyboard, one key of the base layer types Enter when tapped and switches to another layer while held. Give that key's position and the number of the layer it switches to, as "row,col layer".</question>
+    <answer>9,6 3</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Two keys on the keyboard's highest layer restart it into the bootloader. Give their positions in ascending order, separated by a space.</question>
+    <answer>0,0 5,0</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Layer 1 turns a few keys into mouse controls and leaves the rest transparent. Which position on layer 1 is the right mouse button?</question>
+    <answer>7,4</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The base-layer key at 4,6 is a tap-hold key. On the layer it activates while held, which QMK keycode is on the key at 7,6?</question>
+    <answer>KC_LEFT</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Not counting the base layer, which layer has the most keys that are not transparent, and how many? Answer as "layer count".</question>
+    <answer>2 29</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>This keyboard has its own keycode that scrolls with the trackball only while the key is held. What is that keycode's name, and where on layer 1 is it already assigned? Answer as "NAME row,col".</question>
+    <answer>SCRL_MO 7,2</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>On the highest layer, four neighbouring keys change the trackball's CPI. Which position holds the key that raises it by the largest step, and what is the name of the keycode directly to its right that saves the setting? Answer as "row,col NAME".</question>
+    <answer>6,2 KBC_SAVE</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The key that is F12 on layer 2 types a bracket on the base layer of a US-layout computer. Which QMK keycode is it on the base layer?</question>
+    <answer>KC_LBRC</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many macros can the keyboard store, how many bytes of macro memory does it have in total, and what hue is its RGB lighting set to? Answer as "macros bytes hue".</question>
+    <answer>16 128 0</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>With the keyboard's current layout options, how many keys does it have, and what are the other choices of its layout option besides the current one? Answer as "count choice,choice,choice" in the order the keyboard lists them.</question>
+    <answer>64 Right,Left,Dual</answer>
+  </qa_pair>
+</evaluation>
